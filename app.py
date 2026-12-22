@@ -430,14 +430,21 @@ def search():
             })
     except Exception:
         pass
-            if not tracks:
+       if not tracks:
         with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True}) as ydl:
             info = ydl.extract_info(f"scsearch8:{query}", download=False)
             for e in info.get('entries', []):
                 if (e.get('duration') or 0) >= 45:
-                    tracks.append({'id': str(e.get('id')), 'title': e.get('title'), 'artist': e.get('uploader') or 'KRON', 'cover': e.get('thumbnail') or '', 'duration': format_duration(e.get('duration')), 'sc_url': e.get('url')})
-
+                    tracks.append({
+                        'id': str(e.get('id')),
+                        'title': e.get('title'),
+                        'artist': e.get('uploader') or 'KRON',
+                        'cover': e.get('thumbnail') or '',
+                        'duration': format_duration(e.get('duration')),
+                        'sc_url': e.get('url')
+                    })
     return jsonify({'tracks': tracks})
+
 def get_sc_stream(page_url, q):
     opts = {'quiet': True, 'noplaylist': True}
     with yt_dlp.YoutubeDL(opts) as ydl:
