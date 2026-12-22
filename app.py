@@ -2,6 +2,7 @@ from flask import Flask, render_template_string, request, jsonify, Response, sen
 import yt_dlp
 import urllib.request
 import urllib.parse
+import json
 import random
 import os
 
@@ -107,7 +108,7 @@ HTML_TEMPLATE = """
     <div class="bottom-player">
         <div class="player-top">
             <div class="now-playing">
-                <img id="pCover" class="track-cover" style="width:40px;height:40px;" src="https://flaticon.com">
+                <img id="pCover" class="track-cover" style="width:40px;height:40px;" src="/cover?title=KRON">
                 <div class="track-text">
                     <div class="track-name" id="pTitle">KRON Music</div>
                     <div class="track-artist" id="pArtist">Готов к работе</div>
@@ -125,8 +126,7 @@ HTML_TEMPLATE = """
         let queue = [];
         let currentTrack = null;
         let hlsInstance = null;
-        const CACHE_NAME = 'kron-audio-cache-v4';
-        const DEFAULT_COVER = 'https://flaticon.com';
+        const CACHE_NAME = 'kron-audio-cache-v5';
 
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
@@ -135,6 +135,10 @@ HTML_TEMPLATE = """
 
         function saveQuality() {
             localStorage.setItem('kron_quality', document.getElementById('qualitySelect').value);
+        }
+
+        function getCoverUrl(track) {
+            return `/cover?u=${encodeURIComponent(track.cover || '')}&title=${encodeURIComponent(track.title || 'K')}`;
         }
 
         function switchTab(tab, el) {
@@ -177,7 +181,7 @@ HTML_TEMPLATE = """
                 const safeTrack = JSON.stringify(t).replace(/'/g, "&#39;");
                 row.innerHTML = `
                     <div class="track-info" onclick='playTrack(${safeTrack})'>
-                        <img class="track-cover" src="${t.cover || DEFAULT_COVER}">
+                        <img class="track-cover" src="${getCoverUrl(t)}" loading="lazy">
                         <div class="track-text">
                             <div class="track-name">${t.title}</div>
                             <div class="track-artist">${t.artist} • ${t.duration}</div>
@@ -196,7 +200,7 @@ HTML_TEMPLATE = """
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
             document.getElementById('pArtist').innerText = "Загружаю через сервер KRON...";
-            document.getElementById('pCover').src = track.cover || DEFAULT_COVER;
+            document.getElementById('pCover').src = getCoverUrl(track);
 
             const audio = document.getElementById('audio');
             if (hlsInstance) {
@@ -220,7 +224,7 @@ HTML_TEMPLATE = """
                 }
             }
 
-            // 2. Получаем прокси-ссылку через наш сервер Render (работает в РФ без ВПН)
+            // 2. Получаем прокси-ссылку через наш сервер Render
             try {
                 const quality = document.getElementById('qualitySelect').value;
                 const res = await fetch('/play', {
@@ -235,7 +239,7 @@ HTML_TEMPLATE = """
                     return;
                 }
 
-                if (data.is_hls && typeof Hls !== 'undefined' && Hls.isSupported()) {
+                if (data.is_hls && window.Hls && Hls.isSupported()) {
                     hlsInstance = new Hls();
                     hlsInstance.loadSource(data.stream_url);
                     hlsInstance.attachMedia(audio);
@@ -245,6 +249,14 @@ HTML_TEMPLATE = """
                         }).catch(() => {
                             document.getElementById('pArtist').innerText = "Нажми ▶ в плеере";
                         });
+                    });
+                    hlsInstance.on(Hls.Events.ERROR, function(event, errData) {
+                        if (errData.fatal) {
+                            // Запасной прямой режим, если HLS сбоит
+                            audio.src = `/download_file?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
+                            audio.play();
+                            document.getElementById('pArtist').innerText = track.artist;
+                        }
                     });
                 } else {
                     audio.src = data.stream_url;
@@ -256,7 +268,7 @@ HTML_TEMPLATE = """
                 }
                 setupMediaSession(track);
             } catch (e) {
-                document.getElementById('pArtist').innerText = "Сервер просыпается, нажми ещё раз";
+                document.getElementById('pArtist').innerText = "Ошибка загрузки, попробуй другой трек";
             }
         }
 
@@ -327,7 +339,7 @@ HTML_TEMPLATE = """
                     title: track.title,
                     artist: track.artist,
                     album: 'KRON Music',
-                    artwork: [{ src: track.cover || DEFAULT_COVER, sizes: '512x512', type: 'image/png' }]
+                    artwork: [{ src: window.location.origin + getCoverUrl(track), sizes: '512x512', type: 'image/png' }]
                 });
                 navigator.mediaSession.setActionHandler('nexttrack', playNext);
                 navigator.mediaSession.setActionHandler('previoustrack', playPrev);
@@ -342,6 +354,56 @@ def format_duration(sec):
     if not sec: return ""
     m, s = divmod(int(sec), 60)
     return f"{m}:{s:02d}"
+
+def make_svg_cover(title):
+    letter = (title.strip()[0].upper() if title and title.strip() else "K")
+    if not letter.isalnum():
+        letter = "K"
+    svg = f'''<svg xmlns="http://w3.org" width="300" height="300" viewBox="0 0 300 300">
+        <defs>
+            <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#ff3b30"/>
+                <stop offset="100%" stop-color="#1c1c1e"/>
+            </linearGradient>
+        </defs>
+        <rect width="300" height="300" fill="url(#g)"/>
+        <text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-weight="900" font-size="130">{letter}</text>
+        <text x="50%" y="86%" dominant-baseline="middle" text-anchor="middle" fill="rgba(255,255,255,0.6)" font-family="sans-serif" font-weight="700" font-size="22" letter-spacing="4">KRON</text>
+    </svg>'''
+    return Response(svg, content_type='image/svg+xml')
+
+@app.route('/cover')
+def cover():
+    img_url = urllib.parse.unquote(request.args.get('u', '')).strip()
+    title = urllib.parse.unquote(request.args.get('title', 'KRON')).strip()
+
+    # 1. Пробуем загрузить оригинальную обложку трека через сервер Render (без блокировок РФ)
+    if img_url and img_url.startswith('http'):
+        try:
+            high_res = img_url.replace('-large.', '-t500x500.')
+            req = urllib.request.Request(high_res, headers={'User-Agent': 'Mozilla/5.0'})
+            resp = urllib.request.urlopen(req, timeout=4)
+            return Response(resp.read(), content_type=resp.headers.get('Content-Type', 'image/jpeg'))
+        except Exception:
+            pass
+
+    # 2. Если у трека не было своей картинки — ищем официальную обложку по названию
+    if title and title != 'KRON':
+        try:
+            clean_q = title.replace('.mp3', '').replace('(zaycev.net)', '').split('(')[0].strip()
+            api_url = f"https://apple.com{urllib.parse.quote(clean_q)}&media=music&limit=1"
+            req = urllib.request.urlopen(api_url, timeout=3)
+            data = json.loads(req.read().decode('utf-8'))
+            if data.get('results'):
+                art_url = data['results'][0].get('artworkUrl100', '').replace('100x100', '300x300')
+                if art_url:
+                    img_resp = urllib.request.urlopen(art_url, timeout=3)
+                    return Response(img_resp.read(), content_type='image/jpeg')
+        except Exception:
+            pass
+
+    # 3. Если нигде нет обложки — отдаем фирменную генерируемую обложку KRON
+    return make_svg_cover(title)
 
 def get_audio_info(page_url, q):
     opts = {'quiet': True, 'noplaylist': True}
@@ -383,12 +445,15 @@ def search():
             dur = entry.get('duration') or 0
             if dur and dur < 45:
                 continue
+            thumb = entry.get('thumbnail')
+            if not thumb and entry.get('thumbnails'):
+                thumb = entry['thumbnails'][-1].get('url')
             tracks.append({
                 'id': str(entry.get('id') or entry.get('url')),
                 'title': entry.get('title'),
                 'artist': entry.get('uploader') or 'KRON Artist',
                 'webpage_url': entry.get('url'),
-                'cover': entry.get('thumbnail'),
+                'cover': thumb or '',
                 'duration': format_duration(dur)
             })
     return jsonify({'tracks': tracks})
@@ -461,7 +526,6 @@ def download_file():
     if not is_hls:
         req = urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'})
         return Response(urllib.request.urlopen(req, timeout=15).read(), content_type='audio/mpeg')
-    # Собираем HLS-кусочки в один файл на сервере Render для офлайн-кэша
     req = urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'})
     m3u8_text = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
     audio_bytes = bytearray()
@@ -483,12 +547,15 @@ def recommend():
         entries = [e for e in info.get('entries', []) if (e.get('duration') or 0) >= 45]
         random.shuffle(entries)
         for entry in entries[:6]:
+            thumb = entry.get('thumbnail')
+            if not thumb and entry.get('thumbnails'):
+                thumb = entry['thumbnails'][-1].get('url')
             tracks.append({
                 'id': str(entry.get('id') or entry.get('url')),
                 'title': entry.get('title'),
                 'artist': entry.get('uploader') or 'KRON Wave',
                 'webpage_url': entry.get('url'),
-                'cover': entry.get('thumbnail'),
+                'cover': thumb or '',
                 'duration': format_duration(entry.get('duration'))
             })
     return jsonify({'tracks': tracks})
