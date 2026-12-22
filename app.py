@@ -8,8 +8,7 @@ import os
 
 app = Flask(__name__)
 
-# Конструируем домены безопасно, чтобы ни одна ссылка не повредилась при копировании
-DEEZER_API = "https://" + "deezer.com"
+DEEZER_API = "https://api." + "deezer.com"
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -20,7 +19,7 @@ HTML_TEMPLATE = """
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/manifest.json">
-    <title>KRON Music</title>
+    <title>KRON Music v2</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
         body { background: #0a0a0a; color: #fff; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
@@ -89,7 +88,7 @@ HTML_TEMPLATE = """
             </div>
             <div class="wave-card">
                 <div>
-                    <div style="font-weight: 800; font-size: 18px;">Моя волна</div>
+                    <div style="font-weight: 800; font-size: 18px;">Моя волна v2</div>
                     <div style="font-size: 12px; opacity: 0.9;">Умный подбор • Без цензуры и ВПН</div>
                 </div>
                 <button class="wave-btn" onclick="startWave()">▶ Поток</button>
@@ -128,14 +127,13 @@ HTML_TEMPLATE = """
     <script>
         let queue = [];
         let currentTrack = null;
-        const CACHE_NAME = 'kron-audio-v7';
+        const CACHE_NAME = 'kron-audio-v8';
 
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
 
         document.getElementById('qualitySelect').value = localStorage.getItem('kron_quality') || 'med';
 
-        // Встроенный генератор красивой обложки KRON (работает всегда, даже без интернета)
         function makeFallbackCover(title) {
             const letter = (title && title.trim() ? title.trim()[0].toUpperCase() : 'K');
             const svg = `<svg xmlns='http://w3.org' width='200' height='200' viewBox='0 0 200 200'>
@@ -216,7 +214,7 @@ HTML_TEMPLATE = """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Ищу оригинал без цензуры (3-5 сек)...";
+            document.getElementById('pArtist').innerText = "Загружаю оригинал без цензуры (3-5 сек)...";
             
             const fallback = makeFallbackCover(track.title);
             const pCover = document.getElementById('pCover');
@@ -225,7 +223,6 @@ HTML_TEMPLATE = """
 
             const audio = document.getElementById('audio');
 
-            // 1. Проверяем офлайн-кэш
             if ('caches' in window) {
                 const cache = await caches.open(CACHE_NAME);
                 const cachedResponse = await cache.match(track.id);
@@ -241,7 +238,6 @@ HTML_TEMPLATE = """
                 }
             }
 
-            // 2. Грузим чистый MP3 через сервер Render
             const quality = document.getElementById('qualitySelect').value;
             const searchQuery = `${track.artist} - ${track.title}`;
             const streamUrl = `/get_mp3?q_text=${encodeURIComponent(searchQuery)}&sc_url=${encodeURIComponent(track.sc_url || '')}&q=${quality}`;
@@ -376,7 +372,6 @@ def search():
     query = request.json.get('query', '').strip()
     tracks = []
     
-    # 1. Ищем через Deezer API (точные названия, артисты, обложки и ID для рекомендаций)
     try:
         data = fetch_json(f"{DEEZER_API}/search?q={urllib.parse.quote(query)}&limit=8")
         for item in data.get('data', []):
@@ -392,7 +387,6 @@ def search():
     except Exception:
         pass
 
-    # 2. Если редкий ремикс/андеграунд и в Deezer нет — ищем напрямую на SoundCloud
     if not tracks:
         opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -420,7 +414,6 @@ def download_sc_mp3(page_url, q):
         formats = info.get('formats', [])
         headers = info.get('http_headers', {'User-Agent': 'Mozilla/5.0'})
         
-        # Строго отбираем только MP3 форматы (исключаем Opus, который не играет в Safari/Chrome как MP3)
         mp3_direct = [
             f for f in formats 
             if f.get('ext') == 'mp3' and 'm3u8' not in f.get('protocol', '') and f.get('url')
@@ -455,19 +448,16 @@ def get_mp3():
     q = request.args.get('q', 'med')
 
     try:
-        # Если прямая ссылка SoundCloud уже известна — качаем сразу
         if sc_url:
             data = download_sc_mp3(sc_url, q)
             if data and len(data) > 20000:
                 return Response(data, content_type='audio/mpeg', headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
 
-        # Иначе ищем полный трек без цензуры на SoundCloud по названию
         opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"scsearch5:{q_text}", download=False)
             for entry in info.get('entries', []):
                 dur = entry.get('duration') or 0
-                # Пропускаем 30-секундные ознакомительные отрывки (Go+ previews)
                 if dur and dur < 50:
                     continue
                 candidate_url = entry.get('url')
@@ -488,19 +478,16 @@ def smart_wave():
     tracks = []
 
     try:
-        # Если ID артиста не передан — находим его в Deezer
         if not artist_id:
             s_data = fetch_json(f"{DEEZER_API}/search/artist?q={urllib.parse.quote(artist_name)}&limit=1")
             if s_data.get('data'):
                 artist_id = str(s_data['data'][0]['id'])
 
         if artist_id:
-            # 1. Берем похожих артистов (алгоритм рекомендаций Deezer)
             rel_data = fetch_json(f"{DEEZER_API}/artist/{artist_id}/related?limit=6")
             related_artists = rel_data.get('data', [])
             random.shuffle(related_artists)
 
-            # 2. Собираем топ-треки похожих артистов и самого исполнителя
             target_ids = [artist_id] + [str(a['id']) for a in related_artists[:3]]
             for tid in target_ids:
                 top_data = fetch_json(f"{DEEZER_API}/artist/{tid}/top?limit=4")
@@ -518,7 +505,6 @@ def smart_wave():
     except Exception:
         pass
 
-    # Резерв, если артист совсем андеграундный
     if not tracks:
         with app.test_request_context(json={'query': artist_name}):
             return search()
