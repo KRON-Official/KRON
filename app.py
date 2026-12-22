@@ -116,15 +116,25 @@ HTML_TEMPLATE = """
                 <button class="p-btn" onclick="playNext()">⏭</button>
             </div>
         </div>
-        <audio id="audio" controls onended="playNext()"></audio>
+        <audio id="audio" controls playsinline onended="playNext()"></audio>
     </div>
 
     <script>
         let queue = [];
         let currentTrack = null;
+        const CACHE_NAME = 'kron-audio-cache-v2';
+
+        // Очищаем старый битый кэш v1 при запуске
+        if ('caches' in window) {
+            caches.delete('kron-audio-cache-v1');
+        }
+        if (!localStorage.getItem('kron_cache_v2_ready')) {
+            localStorage.removeItem('kron_offline');
+            localStorage.setItem('kron_cache_v2_ready', '1');
+        }
+
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
-        const CACHE_NAME = 'kron-audio-cache-v1';
 
         document.getElementById('qualitySelect').value = localStorage.getItem('kron_quality') || 'med';
 
@@ -190,35 +200,46 @@ HTML_TEMPLATE = """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Загружаю звук...";
+            document.getElementById('pArtist').innerText = "Загружаю поток...";
             if (track.cover) document.getElementById('pCover').src = track.cover;
 
             const audio = document.getElementById('audio');
             const quality = document.getElementById('qualitySelect').value;
             const streamUrl = `/proxy_audio?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
 
+            // Проверяем валидный офлайн-кэш
             if ('caches' in window) {
                 const cache = await caches.open(CACHE_NAME);
                 const cachedResponse = await cache.match(track.id);
                 if (cachedResponse) {
                     const blob = await cachedResponse.blob();
-                    audio.src = URL.createObjectURL(blob);
-                    audio.play();
-                    document.getElementById('pArtist').innerText = track.artist + " (Офлайн-кэш)";
-                    setupMediaSession(track);
-                    return;
+                    if (blob.size > 10000) {
+                        audio.src = URL.createObjectURL(blob);
+                        audio.play();
+                        document.getElementById('pArtist').innerText = track.artist + " (Офлайн)";
+                        setupMediaSession(track);
+                        return;
+                    } else {
+                        await cache.delete(track.id);
+                    }
                 }
             }
 
-            audio.src = streamUrl;
-            audio.play().then(() => {
+            audio.onerror = () => {
+                document.getElementById('pArtist').innerText = "Трек недоступен, выбери другой";
+            };
+
+            audio.onplaying = () => {
                 document.getElementById('pArtist').innerText = track.artist;
-            }).catch(() => {
+                downloadOffline(track, null, true);
+            };
+
+            audio.src = streamUrl;
+            audio.load();
+            audio.play().catch(() => {
                 document.getElementById('pArtist').innerText = "Нажми ▶ в плеере ниже";
             });
             setupMediaSession(track);
-
-            downloadOffline(track, null, true);
         }
 
         async function downloadOffline(track, btn, silent = false) {
@@ -229,11 +250,18 @@ HTML_TEMPLATE = """
                 const streamUrl = `/proxy_audio?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
                 const response = await fetch(streamUrl);
                 if (response.ok && 'caches' in window) {
-                    const cache = await caches.open(CACHE_NAME);
-                    await cache.put(track.id, response);
-                    offlineMeta.push(track);
-                    localStorage.setItem('kron_offline', JSON.stringify(offlineMeta));
-                    if (btn) { btn.innerText = "✅"; btn.classList.add('saved'); }
+                    const clone = response.clone();
+                    const blob = await clone.blob();
+                    // Сохраняем ТОЛЬКО если файл реально скачался (больше 15 КБ)
+                    if (blob.size > 15000) {
+                        const cache = await caches.open(CACHE_NAME);
+                        await cache.put(track.id, response);
+                        offlineMeta.push(track);
+                        localStorage.setItem('kron_offline', JSON.stringify(offlineMeta));
+                        if (btn) { btn.innerText = "✅"; btn.classList.add('saved'); }
+                    } else if (btn) {
+                        btn.innerText = "❌";
+                    }
                 }
             } catch (e) {
                 if (btn) btn.innerText = "⬇️";
@@ -309,18 +337,22 @@ def manifest():
 @app.route('/search', methods=['POST'])
 def search():
     query = request.json.get('query', '')
-    opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 6}
+    opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
     tracks = []
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"scsearch6:{query}", download=False)
+        info = ydl.extract_info(f"scsearch8:{query}", download=False)
         for entry in info.get('entries', []):
+            # Пропускаем превью-отрывки по 30 сек, берем полные треки
+            dur = entry.get('duration') or 0
+            if dur and dur < 45:
+                continue
             tracks.append({
                 'id': str(entry.get('id') or entry.get('url')),
                 'title': entry.get('title'),
                 'artist': entry.get('uploader') or 'KRON Artist',
                 'webpage_url': entry.get('url'),
                 'cover': entry.get('thumbnail'),
-                'duration': format_duration(entry.get('duration'))
+                'duration': format_duration(dur)
             })
     return jsonify({'tracks': tracks})
 
@@ -328,48 +360,72 @@ def search():
 def proxy_audio():
     page_url = request.args.get('url')
     q = request.args.get('q', 'med')
-    opts = {'quiet': True, 'noplaylist': True}
-    
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(page_url, download=False)
-        formats = info.get('formats', [])
-        
-        direct_formats = [
-            f for f in formats 
-            if f.get('acodec') != 'none' and 'm3u8' not in f.get('protocol', '')
-        ]
-        
-        if direct_formats:
-            if q == 'low':
-                chosen = direct_formats[0]
-            elif q == 'high':
-                chosen = direct_formats[-1]
-            else:
-                chosen = direct_formats[len(direct_formats) // 2]
-            direct_url = chosen.get('url')
-        else:
-            direct_url = info.get('url')
+    if not page_url:
+        return Response("No URL", status=400)
 
-    req = urllib.request.Request(direct_url, headers={'User-Agent': 'Mozilla/5.0'})
-    resp = urllib.request.urlopen(req)
-    
-    def generate():
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            yield chunk
+    opts = {'quiet': True, 'noplaylist': True}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(page_url, download=False)
+            formats = info.get('formats', [])
+            headers = info.get('http_headers', {'User-Agent': 'Mozilla/5.0'})
             
-    return Response(generate(), content_type='audio/mpeg')
+            # Берем только прямые прогрессивные MP3/M4A потоки (не m3u8)
+            direct_formats = [
+                f for f in formats 
+                if f.get('acodec') != 'none' 
+                and f.get('url') 
+                and 'm3u8' not in f.get('protocol', '')
+                and '.m3u8' not in f.get('url', '')
+            ]
+            
+            if direct_formats:
+                if q == 'low':
+                    chosen = direct_formats[0]
+                elif q == 'high':
+                    chosen = direct_formats[-1]
+                else:
+                    chosen = direct_formats[len(direct_formats) // 2]
+                direct_url = chosen.get('url')
+            else:
+                direct_url = info.get('url')
+
+        # Пробрасываем Range-заголовок (критично для iPhone Safari и перемотки)
+        range_header = request.headers.get('Range')
+        if range_header:
+            headers['Range'] = range_header
+
+        req = urllib.request.Request(direct_url, headers=headers)
+        resp = urllib.request.urlopen(req, timeout=10)
+        
+        resp_headers = {
+            'Content-Type': resp.headers.get('Content-Type', 'audio/mpeg'),
+            'Accept-Ranges': 'bytes'
+        }
+        if resp.headers.get('Content-Length'):
+            resp_headers['Content-Length'] = resp.headers.get('Content-Length')
+        if resp.headers.get('Content-Range'):
+            resp_headers['Content-Range'] = resp.headers.get('Content-Range')
+
+        def generate():
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+
+        return Response(generate(), status=resp.getcode(), headers=resp_headers)
+    except Exception as e:
+        return Response(str(e), status=502)
 
 @app.route('/recommend', methods=['POST'])
 def recommend():
     seed = request.json.get('seed', 'phonk').split('-')[0].strip()
-    opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 6}
+    opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
     tracks = []
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"scsearch8:{seed}", download=False)
-        entries = info.get('entries', [])
+        info = ydl.extract_info(f"scsearch10:{seed}", download=False)
+        entries = [e for e in info.get('entries', []) if (e.get('duration') or 0) >= 45]
         random.shuffle(entries)
         for entry in entries[:6]:
             tracks.append({
