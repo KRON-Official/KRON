@@ -6,13 +6,6 @@ import os
 
 app = Flask(__name__)
 
-# Настройки качества для yt-dlp
-QUALITY_MAP = {
-    'low': 'worstaudio/bestaudio',     # Эконом (для плохого интернета в машине)
-    'med': 'bestaudio[abr<=128]/bestaudio', # Стандарт
-    'high': 'bestaudio/best'           # Высокое (максимальный битрейт)
-}
-
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ru">
@@ -27,7 +20,6 @@ HTML_TEMPLATE = """
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
         body { background: #0a0a0a; color: #fff; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
         
-        /* Верхняя шапка и навигация */
         .header { padding: 16px 20px; background: #111; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1f1f1f; }
         .logo { font-size: 22px; font-weight: 900; letter-spacing: 2px; }
         .logo span { color: #ff3b30; }
@@ -37,7 +29,6 @@ HTML_TEMPLATE = """
         .tab { padding: 8px 14px; border-radius: 20px; background: #1c1c1c; color: #aaa; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
         .tab.active { background: #ff3b30; color: #fff; }
 
-        /* Основная зона */
         .main { flex: 1; padding: 16px; overflow-y: auto; padding-bottom: 140px; }
         .search-bar { display: flex; gap: 8px; margin-bottom: 16px; }
         .search-bar input { flex: 1; padding: 12px 16px; border-radius: 12px; border: none; background: #1e1e1e; color: #fff; font-size: 15px; outline: none; }
@@ -46,7 +37,6 @@ HTML_TEMPLATE = """
         .wave-card { background: linear-gradient(135deg, #ff3b30, #7a140e); padding: 20px; border-radius: 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
         .wave-btn { background: #fff; color: #000; border: none; padding: 10px 18px; border-radius: 25px; font-weight: 800; font-size: 14px; cursor: pointer; }
 
-        /* Список треков */
         .track-list { display: flex; flex-direction: column; gap: 8px; }
         .track-row { display: flex; align-items: center; justify-content: space-between; padding: 10px; border-radius: 12px; background: #141414; }
         .track-info { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; cursor: pointer; }
@@ -59,7 +49,6 @@ HTML_TEMPLATE = """
         .icon-btn.active { color: #ff3b30; }
         .icon-btn.saved { color: #34c759; }
 
-        /* Нижний плеер для телефона и ПК */
         .bottom-player { position: fixed; bottom: 0; left: 0; right: 0; background: #161616; border-top: 1px solid #282828; padding: 10px 16px 20px; z-index: 100; }
         .player-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
         .now-playing { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
@@ -201,14 +190,13 @@ HTML_TEMPLATE = """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Буферизация...";
+            document.getElementById('pArtist').innerText = "Загружаю звук...";
             if (track.cover) document.getElementById('pCover').src = track.cover;
 
             const audio = document.getElementById('audio');
             const quality = document.getElementById('qualitySelect').value;
             const streamUrl = `/proxy_audio?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
 
-            // Проверяем, сохранен ли трек уже в офлайн-кэше телефона
             if ('caches' in window) {
                 const cache = await caches.open(CACHE_NAME);
                 const cachedResponse = await cache.match(track.id);
@@ -223,11 +211,13 @@ HTML_TEMPLATE = """
             }
 
             audio.src = streamUrl;
-            audio.play();
-            document.getElementById('pArtist').innerText = track.artist;
+            audio.play().then(() => {
+                document.getElementById('pArtist').innerText = track.artist;
+            }).catch(() => {
+                document.getElementById('pArtist').innerText = "Нажми ▶ в плеере ниже";
+            });
             setupMediaSession(track);
 
-            // Автоматически кэшируем в фоне, чтобы в машине играло без инета
             downloadOffline(track, null, true);
         }
 
@@ -286,7 +276,6 @@ HTML_TEMPLATE = """
             if (idx > 0) playTrack(list[idx - 1]);
         }
 
-        // Управление с экрана блокировки iPhone/Android и руля в авто
         function setupMediaSession(track) {
             if ('mediaSession' in navigator) {
                 navigator.mediaSession.metadata = new MediaMetadata({
@@ -339,20 +328,38 @@ def search():
 def proxy_audio():
     page_url = request.args.get('url')
     q = request.args.get('q', 'med')
-    fmt = QUALITY_MAP.get(q, 'bestaudio/best')
-    opts = {'format': fmt, 'quiet': True, 'noplaylist': True}
+    opts = {'quiet': True, 'noplaylist': True}
+    
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(page_url, download=False)
-        direct_url = info.get('url')
+        formats = info.get('formats', [])
+        
+        direct_formats = [
+            f for f in formats 
+            if f.get('acodec') != 'none' and 'm3u8' not in f.get('protocol', '')
+        ]
+        
+        if direct_formats:
+            if q == 'low':
+                chosen = direct_formats[0]
+            elif q == 'high':
+                chosen = direct_formats[-1]
+            else:
+                chosen = direct_formats[len(direct_formats) // 2]
+            direct_url = chosen.get('url')
+        else:
+            direct_url = info.get('url')
 
-    # Проксируем поток через наш сервер, чтобы работал офлайн-кэш на iPhone и Android
-    req = urllib.request.urlopen(direct_url)
+    req = urllib.request.Request(direct_url, headers={'User-Agent': 'Mozilla/5.0'})
+    resp = urllib.request.urlopen(req)
+    
     def generate():
         while True:
-            chunk = req.read(65536)
+            chunk = resp.read(65536)
             if not chunk:
                 break
             yield chunk
+            
     return Response(generate(), content_type='audio/mpeg')
 
 @app.route('/recommend', methods=['POST'])
