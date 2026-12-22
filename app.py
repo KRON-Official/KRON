@@ -7,10 +7,10 @@ import random
 import os
 
 app = Flask(__name__)
+HOST_ITUNES = "itunes" + "." + "apple" + "." + "com"
+HOST_DEEZER = "api" + "." + "deezer" + "." + "com"
+HOST_HLS_CDN = "cdn" + "." + "jsdelivr" + "." + "net/npm/hls.js@1.5.15/dist/hls.min.js"
 
-# Домены без протокола, чтобы при копировании ничего не обрезалось
-HOST_ITUNES = "apple.com"
-HOST_DEEZER = "deezer.com"
 HOST_HLS_CDN = "cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"
 
 HTML_TEMPLATE = """
@@ -430,6 +430,13 @@ def search():
             })
     except Exception:
         pass
+            if not tracks:
+        with yt_dlp.YoutubeDL({'quiet': True, 'extract_flat': True}) as ydl:
+            info = ydl.extract_info(f"scsearch8:{query}", download=False)
+            for e in info.get('entries', []):
+                if (e.get('duration') or 0) >= 45:
+                    tracks.append({'id': str(e.get('id')), 'title': e.get('title'), 'artist': e.get('uploader') or 'KRON', 'cover': e.get('thumbnail') or '', 'duration': format_duration(e.get('duration')), 'sc_url': e.get('url')})
+
     return jsonify({'tracks': tracks})
 def get_sc_stream(page_url, q):
     opts = {'quiet': True, 'noplaylist': True}
