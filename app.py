@@ -1,6 +1,7 @@
 from flask import Flask, render_template_string, request, jsonify, Response, send_from_directory
 import yt_dlp
 import urllib.request
+import urllib.parse
 import random
 import os
 
@@ -85,7 +86,7 @@ HTML_TEMPLATE = """
             <div class="wave-card">
                 <div>
                     <div style="font-weight: 800; font-size: 18px;">Моя волна</div>
-                    <div style="font-size: 12px; opacity: 0.9;">Без цензуры • Умный поток</div>
+                    <div style="font-size: 12px; opacity: 0.9;">Без цензуры • Работает без ВПН</div>
                 </div>
                 <button class="wave-btn" onclick="startWave()">▶ Поток</button>
             </div>
@@ -94,7 +95,7 @@ HTML_TEMPLATE = """
         </div>
 
         <div id="offlineView" style="display:none;">
-            <div style="font-size: 13px; color: #888; margin-bottom: 12px;">Эти треки сохранены в память телефона и играют в машине без интернета:</div>
+            <div style="font-size: 13px; color: #888; margin-bottom: 12px;">Сохранено в телефон — играет в машине даже без интернета:</div>
             <div class="track-list" id="offlineList"></div>
         </div>
 
@@ -124,7 +125,8 @@ HTML_TEMPLATE = """
         let queue = [];
         let currentTrack = null;
         let hlsInstance = null;
-        const CACHE_NAME = 'kron-audio-cache-v3';
+        const CACHE_NAME = 'kron-audio-cache-v4';
+        const DEFAULT_COVER = 'https://flaticon.com';
 
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
@@ -148,7 +150,7 @@ HTML_TEMPLATE = """
         async function searchTracks() {
             const q = document.getElementById('query').value.trim();
             if (!q) return;
-            document.getElementById('status').innerText = "Ищу треки без цензуры...";
+            document.getElementById('status').innerText = "Ищу оригиналы без цензуры...";
             try {
                 const res = await fetch('/search', {
                     method: 'POST',
@@ -160,7 +162,7 @@ HTML_TEMPLATE = """
                 queue = data.tracks || [];
                 renderList(queue, 'trackList');
             } catch (e) {
-                document.getElementById('status').innerText = "Нет сети. Перейди во вкладку «Скачанное (Офлайн)»!";
+                document.getElementById('status').innerText = "Нет сети. Открой вкладку «Скачанное (Офлайн)»!";
             }
         }
 
@@ -175,7 +177,7 @@ HTML_TEMPLATE = """
                 const safeTrack = JSON.stringify(t).replace(/'/g, "&#39;");
                 row.innerHTML = `
                     <div class="track-info" onclick='playTrack(${safeTrack})'>
-                        <img class="track-cover" src="${t.cover || 'https://flaticon.com'}">
+                        <img class="track-cover" src="${t.cover || DEFAULT_COVER}">
                         <div class="track-text">
                             <div class="track-name">${t.title}</div>
                             <div class="track-artist">${t.artist} • ${t.duration}</div>
@@ -193,8 +195,8 @@ HTML_TEMPLATE = """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Получаю поток...";
-            if (track.cover) document.getElementById('pCover').src = track.cover;
+            document.getElementById('pArtist').innerText = "Загружаю через сервер KRON...";
+            document.getElementById('pCover').src = track.cover || DEFAULT_COVER;
 
             const audio = document.getElementById('audio');
             if (hlsInstance) {
@@ -218,53 +220,53 @@ HTML_TEMPLATE = """
                 }
             }
 
-            // 2. Запрашиваем прямую ссылку у нашего облачного сервера
+            // 2. Получаем прокси-ссылку через наш сервер Render (работает в РФ без ВПН)
             try {
                 const quality = document.getElementById('qualitySelect').value;
-                const res = await fetch('/get_stream', {
+                const res = await fetch('/play', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({url: track.webpage_url, title: track.title, q: quality})
+                    body: JSON.stringify({url: track.webpage_url, q: quality})
                 });
                 const data = await res.json();
 
                 if (!data.stream_url) {
-                    document.getElementById('pArtist').innerText = "Не удалось получить аудио";
+                    document.getElementById('pArtist').innerText = "Трек недоступен, выбери соседний";
                     return;
                 }
 
-                // Если это поток .m3u8 (HLS) — запускаем через движок Hls.js (работает везде)
-                if (data.is_hls && Hls.isSupported()) {
+                if (data.is_hls && typeof Hls !== 'undefined' && Hls.isSupported()) {
                     hlsInstance = new Hls();
                     hlsInstance.loadSource(data.stream_url);
                     hlsInstance.attachMedia(audio);
                     hlsInstance.on(Hls.Events.MANIFEST_PARSED, function() {
-                        audio.play();
-                        document.getElementById('pArtist').innerText = track.artist;
+                        audio.play().then(() => {
+                            document.getElementById('pArtist').innerText = track.artist;
+                        }).catch(() => {
+                            document.getElementById('pArtist').innerText = "Нажми ▶ в плеере";
+                        });
                     });
                 } else {
-                    // Для iPhone Safari (он умеет HLS сам) или прямых MP3
                     audio.src = data.stream_url;
                     audio.play().then(() => {
                         document.getElementById('pArtist').innerText = track.artist;
-                        if (!data.is_hls) downloadOffline(track, null, true, data.stream_url);
                     }).catch(() => {
                         document.getElementById('pArtist').innerText = "Нажми ▶ в плеере";
                     });
                 }
                 setupMediaSession(track);
             } catch (e) {
-                document.getElementById('pArtist').innerText = "Ошибка соединения";
+                document.getElementById('pArtist').innerText = "Сервер просыпается, нажми ещё раз";
             }
         }
 
-        async function downloadOffline(track, btn, silent = false, knownUrl = null) {
+        async function downloadOffline(track, btn) {
             if (offlineMeta.some(x => x.id === track.id)) return;
-            if (!silent && btn) btn.innerText = "⏳";
+            if (btn) btn.innerText = "⏳";
             try {
                 const quality = document.getElementById('qualitySelect').value;
-                const proxyUrl = `/proxy_mp3?url=${encodeURIComponent(track.webpage_url)}&title=${encodeURIComponent(track.title)}&q=${quality}`;
-                const response = await fetch(proxyUrl);
+                const dlUrl = `/download_file?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
+                const response = await fetch(dlUrl);
                 if (response.ok && 'caches' in window) {
                     const clone = response.clone();
                     const blob = await clone.blob();
@@ -325,7 +327,7 @@ HTML_TEMPLATE = """
                     title: track.title,
                     artist: track.artist,
                     album: 'KRON Music',
-                    artwork: [{ src: track.cover || 'https://flaticon.com', sizes: '512x512', type: 'image/png' }]
+                    artwork: [{ src: track.cover || DEFAULT_COVER, sizes: '512x512', type: 'image/png' }]
                 });
                 navigator.mediaSession.setActionHandler('nexttrack', playNext);
                 navigator.mediaSession.setActionHandler('previoustrack', playPrev);
@@ -341,13 +343,12 @@ def format_duration(sec):
     m, s = divmod(int(sec), 60)
     return f"{m}:{s:02d}"
 
-def extract_best_audio(page_url, title, q):
+def get_audio_info(page_url, q):
     opts = {'quiet': True, 'noplaylist': True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(page_url, download=False)
         formats = info.get('formats', [])
         
-        # 1. Ищем прямой MP3/M4A (не m3u8)
         direct_formats = [
             f for f in formats 
             if f.get('acodec') != 'none' and f.get('url') 
@@ -355,14 +356,13 @@ def extract_best_audio(page_url, title, q):
         ]
         if direct_formats:
             idx = 0 if q == 'low' else (-1 if q == 'high' else len(direct_formats)//2)
-            return direct_formats[idx].get('url'), False, info.get('http_headers', {})
+            return direct_formats[idx].get('url'), False
 
-        # 2. Если на SoundCloud только HLS (.m3u8), берем его
         hls_formats = [f for f in formats if f.get('acodec') != 'none' and f.get('url')]
         if hls_formats:
-            return hls_formats[-1].get('url'), True, info.get('http_headers', {})
+            return hls_formats[-1].get('url'), True
 
-    return None, False, {}
+    return None, False
 
 @app.route('/')
 def index():
@@ -393,23 +393,85 @@ def search():
             })
     return jsonify({'tracks': tracks})
 
-@app.route('/get_stream', methods=['POST'])
-def get_stream():
+@app.route('/play', methods=['POST'])
+def play():
     data = request.json
-    stream_url, is_hls, _ = extract_best_audio(data.get('url'), data.get('title', ''), data.get('q', 'med'))
-    return jsonify({'stream_url': stream_url, 'is_hls': is_hls})
+    raw_url, is_hls = get_audio_info(data.get('url'), data.get('q', 'med'))
+    if not raw_url:
+        return jsonify({'stream_url': None})
+    encoded = urllib.parse.quote(raw_url, safe='')
+    if is_hls:
+        return jsonify({'stream_url': f'/proxy_m3u8?u={encoded}', 'is_hls': True})
+    return jsonify({'stream_url': f'/proxy_file?u={encoded}', 'is_hls': False})
 
-@app.route('/proxy_mp3')
-def proxy_mp3():
-    page_url = request.args.get('url')
-    title = request.args.get('title', '')
-    q = request.args.get('q', 'med')
-    stream_url, is_hls, headers = extract_best_audio(page_url, title, q)
-    if not stream_url or is_hls:
-        return Response("HLS only", status=400)
-    req = urllib.request.Request(stream_url, headers=headers or {'User-Agent': 'Mozilla/5.0'})
+@app.route('/proxy_m3u8')
+def proxy_m3u8():
+    m3u8_url = urllib.parse.unquote(request.args.get('u', ''))
+    req = urllib.request.Request(m3u8_url, headers={'User-Agent': 'Mozilla/5.0'})
+    content = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
+    
+    lines = []
+    for line in content.splitlines():
+        line = line.strip()
+        if line and not line.startswith('#'):
+            abs_url = urllib.parse.urljoin(m3u8_url, line)
+            lines.append(f'/proxy_seg?u={urllib.parse.quote(abs_url, safe="")}')
+        else:
+            lines.append(line)
+            
+    return Response('\n'.join(lines), content_type='application/vnd.apple.mpegurl')
+
+@app.route('/proxy_seg')
+def proxy_seg():
+    seg_url = urllib.parse.unquote(request.args.get('u', ''))
+    req = urllib.request.Request(seg_url, headers={'User-Agent': 'Mozilla/5.0'})
+    data = urllib.request.urlopen(req, timeout=10).read()
+    return Response(data, content_type='audio/mpeg')
+
+@app.route('/proxy_file')
+def proxy_file():
+    file_url = urllib.parse.unquote(request.args.get('u', ''))
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    if request.headers.get('Range'):
+        headers['Range'] = request.headers.get('Range')
+    req = urllib.request.Request(file_url, headers=headers)
     resp = urllib.request.urlopen(req, timeout=10)
-    return Response(resp.read(), content_type='audio/mpeg')
+    resp_headers = {
+        'Content-Type': resp.headers.get('Content-Type', 'audio/mpeg'),
+        'Accept-Ranges': 'bytes'
+    }
+    if resp.headers.get('Content-Length'):
+        resp_headers['Content-Length'] = resp.headers.get('Content-Length')
+    if resp.headers.get('Content-Range'):
+        resp_headers['Content-Range'] = resp.headers.get('Content-Range')
+    def generate():
+        while True:
+            chunk = resp.read(65536)
+            if not chunk: break
+            yield chunk
+    return Response(generate(), status=resp.getcode(), headers=resp_headers)
+
+@app.route('/download_file')
+def download_file():
+    page_url = request.args.get('url')
+    q = request.args.get('q', 'med')
+    raw_url, is_hls = get_audio_info(page_url, q)
+    if not raw_url:
+        return Response("Error", status=400)
+    if not is_hls:
+        req = urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'})
+        return Response(urllib.request.urlopen(req, timeout=15).read(), content_type='audio/mpeg')
+    # Собираем HLS-кусочки в один файл на сервере Render для офлайн-кэша
+    req = urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'})
+    m3u8_text = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
+    audio_bytes = bytearray()
+    for line in m3u8_text.splitlines():
+        line = line.strip()
+        if line and not line.startswith('#'):
+            seg_url = urllib.parse.urljoin(raw_url, line)
+            seg_req = urllib.request.Request(seg_url, headers={'User-Agent': 'Mozilla/5.0'})
+            audio_bytes.extend(urllib.request.urlopen(seg_req, timeout=10).read())
+    return Response(bytes(audio_bytes), content_type='audio/mpeg')
 
 @app.route('/recommend', methods=['POST'])
 def recommend():
