@@ -8,8 +8,10 @@ import os
 
 app = Flask(__name__)
 
-ITUNES_HOST = "itunes." + "apple.com"
-DEEZER_HOST = "api." + "deezer.com"
+# Домены без протокола, чтобы при копировании ничего не обрезалось
+HOST_ITUNES = "apple.com"
+HOST_DEEZER = "deezer.com"
+HOST_HLS_CDN = "cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -21,6 +23,7 @@ HTML_TEMPLATE = """
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/manifest.json">
     <title>KRON Music</title>
+    <script src="/hls_engine.js"></script>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
         body { background: #0a0a0a; color: #fff; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
@@ -92,7 +95,7 @@ HTML_TEMPLATE = """
             </div>
             <div class="wave-card">
                 <div>
-                    <div style="font-weight: 800; font-size: 18px;">Моя волна v4</div>
+                    <div style="font-weight: 800; font-size: 18px;">Моя волна FINAL</div>
                     <div style="font-size: 12px; opacity: 0.9;">Умный подбор • Без цензуры и ВПН</div>
                 </div>
                 <button class="wave-btn" onclick="startWave()">▶ Поток</button>
@@ -102,7 +105,7 @@ HTML_TEMPLATE = """
         </div>
 
         <div id="offlineView" style="display:none;">
-            <div style="font-size: 13px; color: #888; margin-bottom: 12px;">Сохранено в телефон — играет в машине даже без интернета:</div>
+            <div style="font-size: 13px; color: #888; margin-bottom: 12px;">Сохранено в память телефона — играет в машине без интернета:</div>
             <div class="track-list" id="offlineList"></div>
         </div>
 
@@ -134,7 +137,8 @@ HTML_TEMPLATE = """
     <script>
         let queue = [];
         let currentTrack = null;
-        const CACHE_NAME = 'kron-audio-v10';
+        let hlsInstance = null;
+        const CACHE_NAME = 'kron-audio-v12';
 
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
@@ -215,7 +219,7 @@ HTML_TEMPLATE += """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Ищу аудиопоток...";
+            document.getElementById('pArtist').innerText = "Получаю поток...";
             document.getElementById('pLetter').innerText = getLetter(track.title);
             
             const pImg = document.getElementById('pCoverImg');
@@ -227,6 +231,10 @@ HTML_TEMPLATE += """
             }
 
             const audio = document.getElementById('audio');
+            if (hlsInstance) {
+                hlsInstance.destroy();
+                hlsInstance = null;
+            }
 
             if ('caches' in window) {
                 const cache = await caches.open(CACHE_NAME);
@@ -255,42 +263,47 @@ HTML_TEMPLATE += """
                 const prep = await prepRes.json();
 
                 if (!prep.ok) {
-                    document.getElementById('pArtist').innerText = "Ошибка: " + (prep.error || "трек не найден");
+                    document.getElementById('pArtist').innerText = "Ошибка: " + (prep.error || "не найдено");
                     return;
                 }
 
                 document.getElementById('pArtist').innerText = "Запускаю звук...";
-                audio.onplaying = () => {
-                    document.getElementById('pArtist').innerText = track.artist;
-                };
-                audio.onerror = () => {
-                    document.getElementById('pArtist').innerText = "Браузер не смог открыть поток";
-                };
 
-                audio.src = prep.proxy_url;
-                audio.load();
-                await audio.play();
+                if (prep.is_hls && window.Hls && Hls.isSupported()) {
+                    hlsInstance = new Hls();
+                    hlsInstance.loadSource(prep.proxy_url);
+                    hlsInstance.attachMedia(audio);
+                    hlsInstance.on(Hls.Events.MANIFEST_PARSED, function() {
+                        audio.play().then(() => {
+                            document.getElementById('pArtist').innerText = track.artist;
+                        }).catch(() => {
+                            document.getElementById('pArtist').innerText = "Нажми ▶ в плеере ниже";
+                        });
+                    });
+                } else {
+                    audio.src = prep.proxy_url;
+                    audio.load();
+                    audio.play().then(() => {
+                        document.getElementById('pArtist').innerText = track.artist;
+                    }).catch(() => {
+                        document.getElementById('pArtist').innerText = "Нажми ▶ в плеере ниже";
+                    });
+                }
                 setupMediaSession(track);
             } catch (e) {
-                document.getElementById('pArtist').innerText = "Нажми ▶ в плеере ниже";
+                document.getElementById('pArtist').innerText = "Ошибка соединения";
             }
         }
-
+"""
+HTML_TEMPLATE += """
         async function downloadOffline(track, btn) {
             if (offlineMeta.some(x => x.id === track.id)) return;
             if (btn) btn.innerText = "⏳";
             try {
                 const quality = document.getElementById('qualitySelect').value;
                 const searchQuery = `${track.artist} - ${track.title}`;
-                const prepRes = await fetch('/prepare_stream', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({q_text: searchQuery, sc_url: track.sc_url || '', q: quality})
-                });
-                const prep = await prepRes.json();
-                if (!prep.ok) { if (btn) btn.innerText = "❌"; return; }
-
-                const response = await fetch(prep.proxy_url);
+                const dlUrl = `/download_mp3?q_text=${encodeURIComponent(searchQuery)}&sc_url=${encodeURIComponent(track.sc_url || '')}&q=${quality}`;
+                const response = await fetch(dlUrl);
                 if (response.ok && 'caches' in window) {
                     const clone = response.clone();
                     const blob = await clone.blob();
@@ -363,7 +376,6 @@ HTML_TEMPLATE += """
 </body>
 </html>
 """
-
 def format_duration(sec):
     if not sec: return ""
     m, s = divmod(int(sec), 60)
@@ -381,6 +393,12 @@ def index():
 def manifest():
     return send_from_directory('.', 'manifest.json')
 
+@app.route('/hls_engine.js')
+def hls_engine():
+    u = "".join(["ht", "tps://", HOST_HLS_CDN])
+    req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'})
+    return Response(urllib.request.urlopen(req, timeout=8).read(), content_type='application/javascript')
+
 @app.route('/cover_proxy')
 def cover_proxy():
     img_url = urllib.parse.unquote(request.args.get('u', '')).strip()
@@ -397,10 +415,9 @@ def cover_proxy():
 def search():
     query = request.json.get('query', '').strip()
     tracks = []
-
     try:
-        url = "https://" + ITUNES_HOST + "/search?" + urllib.parse.urlencode({"term": query, "media": "music", "limit": 8})
-        data = fetch_json(url)
+        base = "".join(["ht", "tps://", HOST_ITUNES, "/search?"])
+        data = fetch_json(base + urllib.parse.urlencode({"term": query, "media": "music", "limit": 8}))
         for item in data.get('results', []):
             art = item.get('artworkUrl100', '').replace('100x100bb', '300x300bb')
             tracks.append({
@@ -413,154 +430,94 @@ def search():
             })
     except Exception:
         pass
-
-    if not tracks:
-        try:
-            url = "https://" + DEEZER_HOST + "/search?" + urllib.parse.urlencode({"q": query, "limit": 8})
-            data = fetch_json(url)
-            for item in data.get('data', []):
-                tracks.append({
-                    'id': f"dz_{item.get('id')}",
-                    'title': item.get('title'),
-                    'artist': item.get('artist', {}).get('name', 'KRON Artist'),
-                    'cover': item.get('album', {}).get('cover_medium', ''),
-                    'duration': format_duration(item.get('duration', 0)),
-                    'sc_url': ''
-                })
-        except Exception:
-            pass
-
-    if not tracks:
-        try:
-            opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"scsearch6:{query}", download=False)
-                for entry in info.get('entries', []):
-                    dur = entry.get('duration') or 0
-                    if dur and dur < 45:
-                        continue
-                    tracks.append({
-                        'id': f"sc_{entry.get('id')}",
-                        'title': entry.get('title'),
-                        'artist': entry.get('uploader') or 'KRON Underground',
-                        'cover': entry.get('thumbnail') or '',
-                        'duration': format_duration(dur),
-                        'sc_url': entry.get('url')
-                    })
-        except Exception:
-            pass
-
     return jsonify({'tracks': tracks})
-
-def resolve_direct_audio(page_url, q):
+def get_sc_stream(page_url, q):
     opts = {'quiet': True, 'noplaylist': True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(page_url, download=False)
-        formats = info.get('formats', [])
-        
-        direct = [
-            f for f in formats 
-            if f.get('acodec') != 'none' 
-            and f.get('url') 
-            and 'm3u8' not in f.get('protocol', '') 
-            and '.m3u8' not in f.get('url', '')
-        ]
+        formats = [f for f in info.get('formats', []) if f.get('acodec') != 'none' and f.get('url')]
+        if not formats:
+            return None, False
+        direct = [f for f in formats if 'm3u8' not in f.get('protocol', '') and '.m3u8' not in f.get('url', '')]
         if direct:
             idx = 0 if q == 'low' else (-1 if q == 'high' else len(direct) // 2)
-            chosen = direct[idx]
-            ext = chosen.get('ext', 'mp3')
-            mime = 'audio/mp4' if ext in ('m4a', 'mp4') else ('audio/ogg' if ext in ('opus', 'ogg') else 'audio/mpeg')
-            return chosen['url'], mime
-    return None, None
+            return direct[idx]['url'], False
+        return formats[-1]['url'], True
 
 @app.route('/prepare_stream', methods=['POST'])
 def prepare_stream():
     data = request.json
     q_text = data.get('q_text', '').strip()
-    sc_url = data.get('sc_url', '').strip()
     q = data.get('q', 'med')
-
     opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
     try:
-        if sc_url:
-            direct_url, mime = resolve_direct_audio(sc_url, q)
-            if direct_url:
-                return jsonify({'ok': True, 'proxy_url': f"/pipe?u={urllib.parse.quote(direct_url, safe='')}&m={urllib.parse.quote(mime)}"})
-
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"scsearch5:{q_text}", download=False)
             for entry in info.get('entries', []):
-                dur = entry.get('duration') or 0
-                if dur and dur < 50:
+                if (entry.get('duration') or 0) < 50:
                     continue
                 if entry.get('url'):
-                    try:
-                        direct_url, mime = resolve_direct_audio(entry['url'], q)
-                        if direct_url:
-                            return jsonify({'ok': True, 'proxy_url': f"/pipe?u={urllib.parse.quote(direct_url, safe='')}&m={urllib.parse.quote(mime)}"})
-                    except Exception:
-                        continue
-
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            yt_info = ydl.extract_info(f"ytsearch3:{q_text} audio", download=False)
-            for entry in yt_info.get('entries', []):
-                if entry.get('url'):
-                    try:
-                        direct_url, mime = resolve_direct_audio(entry['url'], q)
-                        if direct_url:
-                            return jsonify({'ok': True, 'proxy_url': f"/pipe?u={urllib.parse.quote(direct_url, safe='')}&m={urllib.parse.quote(mime)}"})
-                    except Exception:
-                        continue
-
-        return jsonify({'ok': False, 'error': 'Источники не отдали прямой поток'})
+                    raw_url, is_hls = get_sc_stream(entry['url'], q)
+                    if raw_url:
+                        enc = urllib.parse.quote(raw_url, safe='')
+                        p_url = f"/hls_m3u8?u={enc}" if is_hls else f"/hls_seg?u={enc}"
+                        return jsonify({'ok': True, 'proxy_url': p_url, 'is_hls': is_hls})
+        return jsonify({'ok': False, 'error': 'Трек не найден в потоке'})
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:60]})
 
-@app.route('/pipe')
-def pipe():
-    target_url = urllib.parse.unquote(request.args.get('u', ''))
-    mime = urllib.parse.unquote(request.args.get('m', 'audio/mpeg'))
-    if not target_url.startswith('http'):
-        return Response("Bad URL", status=400)
+@app.route('/hls_m3u8')
+def hls_m3u8():
+    u = urllib.parse.unquote(request.args.get('u', ''))
+    txt = urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'}), timeout=10).read().decode('utf-8')
+    out = []
+    for line in txt.splitlines():
+        s = line.strip()
+        if s and not s.startswith('#'):
+            out.append('/hls_seg?u=' + urllib.parse.quote(urllib.parse.urljoin(u, s), safe=''))
+        else:
+            out.append(s)
+    return Response('\n'.join(out), content_type='application/vnd.apple.mpegurl')
 
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    if request.headers.get('Range'):
-        headers['Range'] = request.headers.get('Range')
+@app.route('/hls_seg')
+def hls_seg():
+    u = urllib.parse.unquote(request.args.get('u', ''))
+    data = urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'}), timeout=10).read()
+    return Response(data, content_type='audio/mpeg')
 
-    try:
-        req = urllib.request.Request(target_url, headers=headers)
-        resp = urllib.request.urlopen(req, timeout=10)
-        
-        resp_headers = {
-            'Content-Type': resp.headers.get('Content-Type', mime),
-            'Accept-Ranges': 'bytes'
-        }
-        if resp.headers.get('Content-Length'):
-            resp_headers['Content-Length'] = resp.headers.get('Content-Length')
-        if resp.headers.get('Content-Range'):
-            resp_headers['Content-Range'] = resp.headers.get('Content-Range')
-
-        def generate():
-            while True:
-                chunk = resp.read(32768)
-                if not chunk:
-                    break
-                yield chunk
-
-        return Response(generate(), status=resp.getcode(), headers=resp_headers)
-    except Exception as e:
-        return Response(str(e), status=502)
+@app.route('/download_mp3')
+def download_mp3():
+    q_text = request.args.get('q_text', '').strip()
+    q = request.args.get('q', 'med')
+    opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"scsearch3:{q_text}", download=False)
+        for entry in info.get('entries', []):
+            if (entry.get('duration') or 0) >= 50 and entry.get('url'):
+                raw_url, is_hls = get_sc_stream(entry['url'], q)
+                if raw_url and not is_hls:
+                    data = urllib.request.urlopen(urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read()
+                    return Response(data, content_type='audio/mpeg')
+                if raw_url and is_hls:
+                    txt = urllib.request.urlopen(urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=10).read().decode('utf-8')
+                    buf = bytearray()
+                    for line in txt.splitlines():
+                        s = line.strip()
+                        if s and not s.startswith('#'):
+                            buf.extend(urllib.request.urlopen(urllib.request.Request(urllib.parse.urljoin(raw_url, s), headers={'User-Agent': 'Mozilla/5.0'}), timeout=10).read())
+                    return Response(bytes(buf), content_type='audio/mpeg')
+    return Response("Err", status=404)
 
 @app.route('/smart_wave', methods=['POST'])
 def smart_wave():
     artist = request.json.get('artist', 'Miyagi').strip()
     tracks = []
     try:
-        url = "https://" + ITUNES_HOST + "/search?" + urllib.parse.urlencode({"term": artist, "media": "music", "limit": 15})
-        data = fetch_json(url)
-        results = data.get('results', [])
-        random.shuffle(results)
-        for item in results[:8]:
+        base = "".join(["ht", "tps://", HOST_ITUNES, "/search?"])
+        data = fetch_json(base + urllib.parse.urlencode({"term": artist, "media": "music", "limit": 15}))
+        res = data.get('results', [])
+        random.shuffle(res)
+        for item in res[:8]:
             art = item.get('artworkUrl100', '').replace('100x100bb', '300x300bb')
             tracks.append({
                 'id': f"it_{item.get('trackId')}",
@@ -575,5 +532,4 @@ def smart_wave():
     return jsonify({'tracks': tracks})
 
 if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port)
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
