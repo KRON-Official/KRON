@@ -16,6 +16,7 @@ HTML_TEMPLATE = """
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/manifest.json">
     <title>KRON Music</title>
+    <script src="https://jsdelivr.net"></script>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
         body { background: #0a0a0a; color: #fff; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
@@ -122,16 +123,8 @@ HTML_TEMPLATE = """
     <script>
         let queue = [];
         let currentTrack = null;
-        const CACHE_NAME = 'kron-audio-cache-v2';
-
-        // Очищаем старый битый кэш v1 при запуске
-        if ('caches' in window) {
-            caches.delete('kron-audio-cache-v1');
-        }
-        if (!localStorage.getItem('kron_cache_v2_ready')) {
-            localStorage.removeItem('kron_offline');
-            localStorage.setItem('kron_cache_v2_ready', '1');
-        }
+        let hlsInstance = null;
+        const CACHE_NAME = 'kron-audio-cache-v3';
 
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
@@ -200,59 +193,81 @@ HTML_TEMPLATE = """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Загружаю поток...";
+            document.getElementById('pArtist').innerText = "Получаю поток...";
             if (track.cover) document.getElementById('pCover').src = track.cover;
 
             const audio = document.getElementById('audio');
-            const quality = document.getElementById('qualitySelect').value;
-            const streamUrl = `/proxy_audio?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
+            if (hlsInstance) {
+                hlsInstance.destroy();
+                hlsInstance = null;
+            }
 
-            // Проверяем валидный офлайн-кэш
+            // 1. Проверяем офлайн-кэш
             if ('caches' in window) {
                 const cache = await caches.open(CACHE_NAME);
                 const cachedResponse = await cache.match(track.id);
                 if (cachedResponse) {
                     const blob = await cachedResponse.blob();
-                    if (blob.size > 10000) {
+                    if (blob.size > 15000) {
                         audio.src = URL.createObjectURL(blob);
                         audio.play();
                         document.getElementById('pArtist').innerText = track.artist + " (Офлайн)";
                         setupMediaSession(track);
                         return;
-                    } else {
-                        await cache.delete(track.id);
                     }
                 }
             }
 
-            audio.onerror = () => {
-                document.getElementById('pArtist').innerText = "Трек недоступен, выбери другой";
-            };
+            // 2. Запрашиваем прямую ссылку у нашего облачного сервера
+            try {
+                const quality = document.getElementById('qualitySelect').value;
+                const res = await fetch('/get_stream', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({url: track.webpage_url, title: track.title, q: quality})
+                });
+                const data = await res.json();
 
-            audio.onplaying = () => {
-                document.getElementById('pArtist').innerText = track.artist;
-                downloadOffline(track, null, true);
-            };
+                if (!data.stream_url) {
+                    document.getElementById('pArtist').innerText = "Не удалось получить аудио";
+                    return;
+                }
 
-            audio.src = streamUrl;
-            audio.load();
-            audio.play().catch(() => {
-                document.getElementById('pArtist').innerText = "Нажми ▶ в плеере ниже";
-            });
-            setupMediaSession(track);
+                // Если это поток .m3u8 (HLS) — запускаем через движок Hls.js (работает везде)
+                if (data.is_hls && Hls.isSupported()) {
+                    hlsInstance = new Hls();
+                    hlsInstance.loadSource(data.stream_url);
+                    hlsInstance.attachMedia(audio);
+                    hlsInstance.on(Hls.Events.MANIFEST_PARSED, function() {
+                        audio.play();
+                        document.getElementById('pArtist').innerText = track.artist;
+                    });
+                } else {
+                    // Для iPhone Safari (он умеет HLS сам) или прямых MP3
+                    audio.src = data.stream_url;
+                    audio.play().then(() => {
+                        document.getElementById('pArtist').innerText = track.artist;
+                        if (!data.is_hls) downloadOffline(track, null, true, data.stream_url);
+                    }).catch(() => {
+                        document.getElementById('pArtist').innerText = "Нажми ▶ в плеере";
+                    });
+                }
+                setupMediaSession(track);
+            } catch (e) {
+                document.getElementById('pArtist').innerText = "Ошибка соединения";
+            }
         }
 
-        async function downloadOffline(track, btn, silent = false) {
+        async function downloadOffline(track, btn, silent = false, knownUrl = null) {
             if (offlineMeta.some(x => x.id === track.id)) return;
             if (!silent && btn) btn.innerText = "⏳";
             try {
                 const quality = document.getElementById('qualitySelect').value;
-                const streamUrl = `/proxy_audio?url=${encodeURIComponent(track.webpage_url)}&q=${quality}`;
-                const response = await fetch(streamUrl);
+                const proxyUrl = `/proxy_mp3?url=${encodeURIComponent(track.webpage_url)}&title=${encodeURIComponent(track.title)}&q=${quality}`;
+                const response = await fetch(proxyUrl);
                 if (response.ok && 'caches' in window) {
                     const clone = response.clone();
                     const blob = await clone.blob();
-                    // Сохраняем ТОЛЬКО если файл реально скачался (больше 15 КБ)
                     if (blob.size > 15000) {
                         const cache = await caches.open(CACHE_NAME);
                         await cache.put(track.id, response);
@@ -326,6 +341,29 @@ def format_duration(sec):
     m, s = divmod(int(sec), 60)
     return f"{m}:{s:02d}"
 
+def extract_best_audio(page_url, title, q):
+    opts = {'quiet': True, 'noplaylist': True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(page_url, download=False)
+        formats = info.get('formats', [])
+        
+        # 1. Ищем прямой MP3/M4A (не m3u8)
+        direct_formats = [
+            f for f in formats 
+            if f.get('acodec') != 'none' and f.get('url') 
+            and 'm3u8' not in f.get('protocol', '') and '.m3u8' not in f.get('url', '')
+        ]
+        if direct_formats:
+            idx = 0 if q == 'low' else (-1 if q == 'high' else len(direct_formats)//2)
+            return direct_formats[idx].get('url'), False, info.get('http_headers', {})
+
+        # 2. Если на SoundCloud только HLS (.m3u8), берем его
+        hls_formats = [f for f in formats if f.get('acodec') != 'none' and f.get('url')]
+        if hls_formats:
+            return hls_formats[-1].get('url'), True, info.get('http_headers', {})
+
+    return None, False, {}
+
 @app.route('/')
 def index():
     return render_template_string(HTML_TEMPLATE)
@@ -342,7 +380,6 @@ def search():
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"scsearch8:{query}", download=False)
         for entry in info.get('entries', []):
-            # Пропускаем превью-отрывки по 30 сек, берем полные треки
             dur = entry.get('duration') or 0
             if dur and dur < 45:
                 continue
@@ -356,67 +393,23 @@ def search():
             })
     return jsonify({'tracks': tracks})
 
-@app.route('/proxy_audio')
-def proxy_audio():
+@app.route('/get_stream', methods=['POST'])
+def get_stream():
+    data = request.json
+    stream_url, is_hls, _ = extract_best_audio(data.get('url'), data.get('title', ''), data.get('q', 'med'))
+    return jsonify({'stream_url': stream_url, 'is_hls': is_hls})
+
+@app.route('/proxy_mp3')
+def proxy_mp3():
     page_url = request.args.get('url')
+    title = request.args.get('title', '')
     q = request.args.get('q', 'med')
-    if not page_url:
-        return Response("No URL", status=400)
-
-    opts = {'quiet': True, 'noplaylist': True}
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(page_url, download=False)
-            formats = info.get('formats', [])
-            headers = info.get('http_headers', {'User-Agent': 'Mozilla/5.0'})
-            
-            # Берем только прямые прогрессивные MP3/M4A потоки (не m3u8)
-            direct_formats = [
-                f for f in formats 
-                if f.get('acodec') != 'none' 
-                and f.get('url') 
-                and 'm3u8' not in f.get('protocol', '')
-                and '.m3u8' not in f.get('url', '')
-            ]
-            
-            if direct_formats:
-                if q == 'low':
-                    chosen = direct_formats[0]
-                elif q == 'high':
-                    chosen = direct_formats[-1]
-                else:
-                    chosen = direct_formats[len(direct_formats) // 2]
-                direct_url = chosen.get('url')
-            else:
-                direct_url = info.get('url')
-
-        # Пробрасываем Range-заголовок (критично для iPhone Safari и перемотки)
-        range_header = request.headers.get('Range')
-        if range_header:
-            headers['Range'] = range_header
-
-        req = urllib.request.Request(direct_url, headers=headers)
-        resp = urllib.request.urlopen(req, timeout=10)
-        
-        resp_headers = {
-            'Content-Type': resp.headers.get('Content-Type', 'audio/mpeg'),
-            'Accept-Ranges': 'bytes'
-        }
-        if resp.headers.get('Content-Length'):
-            resp_headers['Content-Length'] = resp.headers.get('Content-Length')
-        if resp.headers.get('Content-Range'):
-            resp_headers['Content-Range'] = resp.headers.get('Content-Range')
-
-        def generate():
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                yield chunk
-
-        return Response(generate(), status=resp.getcode(), headers=resp_headers)
-    except Exception as e:
-        return Response(str(e), status=502)
+    stream_url, is_hls, headers = extract_best_audio(page_url, title, q)
+    if not stream_url or is_hls:
+        return Response("HLS only", status=400)
+    req = urllib.request.Request(stream_url, headers=headers or {'User-Agent': 'Mozilla/5.0'})
+    resp = urllib.request.urlopen(req, timeout=10)
+    return Response(resp.read(), content_type='audio/mpeg')
 
 @app.route('/recommend', methods=['POST'])
 def recommend():
