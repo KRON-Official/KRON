@@ -8,7 +8,11 @@ import os
 
 app = Flask(__name__)
 
-DEEZER_API = "https://api." + "deezer.com"
+def build_url(host, path, params=None):
+    base = "https://" + host + path
+    if params:
+        return base + "?" + urllib.parse.urlencode(params)
+    return base
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -19,7 +23,7 @@ HTML_TEMPLATE = """
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/manifest.json">
-    <title>KRON Music v2</title>
+    <title>KRON Music</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
         body { background: #0a0a0a; color: #fff; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
@@ -45,7 +49,11 @@ HTML_TEMPLATE = """
         .track-row { display: flex; align-items: center; justify-content: space-between; padding: 10px; border-radius: 12px; background: #141414; }
         .track-row:active { background: #1f1f1f; }
         .track-info { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; cursor: pointer; }
-        .track-cover { width: 48px; height: 48px; border-radius: 8px; background: #252525; object-fit: cover; flex-shrink: 0; }
+        
+        /* Умная обложка: градиентная плитка + картинка поверх */
+        .cover-wrap { position: relative; width: 48px; height: 48px; border-radius: 8px; background: linear-gradient(135deg, #ff3b30, #2c1616); display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 20px; color: #fff; overflow: hidden; flex-shrink: 0; }
+        .cover-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+
         .track-text { min-width: 0; }
         .track-name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .track-artist { font-size: 12px; color: #888; margin-top: 2px; }
@@ -88,7 +96,7 @@ HTML_TEMPLATE = """
             </div>
             <div class="wave-card">
                 <div>
-                    <div style="font-weight: 800; font-size: 18px;">Моя волна v2</div>
+                    <div style="font-weight: 800; font-size: 18px;">Моя волна v3</div>
                     <div style="font-size: 12px; opacity: 0.9;">Умный подбор • Без цензуры и ВПН</div>
                 </div>
                 <button class="wave-btn" onclick="startWave()">▶ Поток</button>
@@ -98,7 +106,7 @@ HTML_TEMPLATE = """
         </div>
 
         <div id="offlineView" style="display:none;">
-            <div style="font-size: 13px; color: #888; margin-bottom: 12px;">Сохранено в память телефона — играет в машине без интернета:</div>
+            <div style="font-size: 13px; color: #888; margin-bottom: 12px;">Сохранено в телефон — играет в машине даже без интернета:</div>
             <div class="track-list" id="offlineList"></div>
         </div>
 
@@ -110,7 +118,10 @@ HTML_TEMPLATE = """
     <div class="bottom-player">
         <div class="player-top">
             <div class="now-playing">
-                <img id="pCover" class="track-cover" style="width:42px;height:42px;" src="">
+                <div class="cover-wrap" style="width:42px;height:42px;" id="pCoverBox">
+                    <span id="pLetter">K</span>
+                    <img id="pCoverImg" style="display:none;" onerror="this.style.display='none'">
+                </div>
                 <div class="track-text">
                     <div class="track-name" id="pTitle">KRON Music</div>
                     <div class="track-artist" id="pArtist">Готов к работе</div>
@@ -127,30 +138,21 @@ HTML_TEMPLATE = """
     <script>
         let queue = [];
         let currentTrack = null;
-        const CACHE_NAME = 'kron-audio-v8';
+        const CACHE_NAME = 'kron-audio-v9';
 
         let likedTracks = JSON.parse(localStorage.getItem('kron_likes') || '[]');
         let offlineMeta = JSON.parse(localStorage.getItem('kron_offline') || '[]');
 
         document.getElementById('qualitySelect').value = localStorage.getItem('kron_quality') || 'med';
 
-        function makeFallbackCover(title) {
-            const letter = (title && title.trim() ? title.trim()[0].toUpperCase() : 'K');
-            const svg = `<svg xmlns='http://w3.org' width='200' height='200' viewBox='0 0 200 200'>
-                <defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'>
-                    <stop offset='0%' stop-color='#ff3b30'/><stop offset='100%' stop-color='#18181b'/>
-                </linearGradient></defs>
-                <rect width='200' height='200' fill='url(#g)'/>
-                <text x='50%' y='54%' dominant-baseline='middle' text-anchor='middle' fill='#ffffff' font-family='sans-serif' font-weight='900' font-size='90'>${letter}</text>
-                <text x='50%' y='86%' dominant-baseline='middle' text-anchor='middle' fill='rgba(255,255,255,0.65)' font-family='sans-serif' font-weight='700' font-size='15' letter-spacing='3'>KRON</text>
-            </svg>`;
-            return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
-        }
-
-        document.getElementById('pCover').src = makeFallbackCover('KRON');
-
         function saveQuality() {
             localStorage.setItem('kron_quality', document.getElementById('qualitySelect').value);
+        }
+
+        function getLetter(title) {
+            if (!title || !title.trim()) return 'K';
+            const ch = title.trim()[0].toUpperCase();
+            return /[A-ZА-ЯЁ0-9]/.test(ch) ? ch : 'K';
         }
 
         function switchTab(tab, el) {
@@ -191,12 +193,14 @@ HTML_TEMPLATE = """
                 const row = document.createElement('div');
                 row.className = 'track-row';
                 const safeTrack = JSON.stringify(t).replace(/'/g, "&#39;");
-                const fallback = makeFallbackCover(t.title);
-                const coverSrc = t.cover ? `/cover_proxy?u=${encodeURIComponent(t.cover)}` : fallback;
+                const letter = getLetter(t.title);
+                const imgHtml = t.cover 
+                    ? `<img src="/cover_proxy?u=${encodeURIComponent(t.cover)}" onerror="this.style.display='none'">` 
+                    : '';
 
                 row.innerHTML = `
                     <div class="track-info" onclick='playTrack(${safeTrack})'>
-                        <img class="track-cover" src="${coverSrc}" onerror="this.onerror=null;this.src='${fallback}';">
+                        <div class="cover-wrap">${letter}${imgHtml}</div>
                         <div class="track-text">
                             <div class="track-name">${t.title}</div>
                             <div class="track-artist">${t.artist} • ${t.duration}</div>
@@ -214,12 +218,16 @@ HTML_TEMPLATE = """
         async function playTrack(track) {
             currentTrack = track;
             document.getElementById('pTitle').innerText = track.title;
-            document.getElementById('pArtist').innerText = "Загружаю оригинал без цензуры (3-5 сек)...";
+            document.getElementById('pArtist').innerText = "Загружаю поток (3-5 сек)...";
+            document.getElementById('pLetter').innerText = getLetter(track.title);
             
-            const fallback = makeFallbackCover(track.title);
-            const pCover = document.getElementById('pCover');
-            pCover.onerror = () => { pCover.src = fallback; };
-            pCover.src = track.cover ? `/cover_proxy?u=${encodeURIComponent(track.cover)}` : fallback;
+            const pImg = document.getElementById('pCoverImg');
+            if (track.cover) {
+                pImg.src = `/cover_proxy?u=${encodeURIComponent(track.cover)}`;
+                pImg.style.display = 'block';
+            } else {
+                pImg.style.display = 'none';
+            }
 
             const audio = document.getElementById('audio');
 
@@ -228,7 +236,7 @@ HTML_TEMPLATE = """
                 const cachedResponse = await cache.match(track.id);
                 if (cachedResponse) {
                     const blob = await cachedResponse.blob();
-                    if (blob.size > 20000) {
+                    if (blob.size > 15000) {
                         audio.src = URL.createObjectURL(blob);
                         audio.play();
                         document.getElementById('pArtist').innerText = track.artist + " (Офлайн)";
@@ -240,13 +248,13 @@ HTML_TEMPLATE = """
 
             const quality = document.getElementById('qualitySelect').value;
             const searchQuery = `${track.artist} - ${track.title}`;
-            const streamUrl = `/get_mp3?q_text=${encodeURIComponent(searchQuery)}&sc_url=${encodeURIComponent(track.sc_url || '')}&q=${quality}`;
+            const streamUrl = `/stream?q_text=${encodeURIComponent(searchQuery)}&sc_url=${encodeURIComponent(track.sc_url || '')}&q=${quality}`;
 
             audio.oncanplay = () => {
                 document.getElementById('pArtist').innerText = track.artist;
             };
             audio.onerror = () => {
-                document.getElementById('pArtist').innerText = "Не удалось загрузить этот трек, выбери другой";
+                document.getElementById('pArtist').innerText = "Ошибка потока, выбери соседний трек";
             };
 
             audio.src = streamUrl;
@@ -263,12 +271,12 @@ HTML_TEMPLATE = """
             try {
                 const quality = document.getElementById('qualitySelect').value;
                 const searchQuery = `${track.artist} - ${track.title}`;
-                const dlUrl = `/get_mp3?q_text=${encodeURIComponent(searchQuery)}&sc_url=${encodeURIComponent(track.sc_url || '')}&q=${quality}`;
+                const dlUrl = `/stream?q_text=${encodeURIComponent(searchQuery)}&sc_url=${encodeURIComponent(track.sc_url || '')}&q=${quality}`;
                 const response = await fetch(dlUrl);
                 if (response.ok && 'caches' in window) {
                     const clone = response.clone();
                     const blob = await clone.blob();
-                    if (blob.size > 20000) {
+                    if (blob.size > 15000) {
                         const cache = await caches.open(CACHE_NAME);
                         await cache.put(track.id, response);
                         offlineMeta.push(track);
@@ -293,13 +301,13 @@ HTML_TEMPLATE = """
         async function startWave() {
             const baseTrack = likedTracks.length > 0 
                 ? likedTracks[Math.floor(Math.random() * likedTracks.length)] 
-                : (currentTrack || {artist: 'Miyagi', artist_id: ''});
+                : (currentTrack || {artist: 'Miyagi'});
 
-            document.getElementById('status').innerText = "Умный алгоритм подбирает волну...";
+            document.getElementById('status').innerText = "Подбираю похожие треки...";
             const res = await fetch('/smart_wave', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({artist: baseTrack.artist, artist_id: baseTrack.artist_id || ''})
+                body: JSON.stringify({artist: baseTrack.artist})
             });
             const data = await res.json();
             document.getElementById('status').innerText = "";
@@ -345,7 +353,7 @@ def format_duration(sec):
 
 def fetch_json(url):
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    return json.loads(urllib.request.urlopen(req, timeout=5).read().decode('utf-8'))
+    return json.loads(urllib.request.urlopen(req, timeout=6).read().decode('utf-8'))
 
 @app.route('/')
 def index():
@@ -362,7 +370,7 @@ def cover_proxy():
         return Response("No image", status=404)
     try:
         req = urllib.request.Request(img_url, headers={'User-Agent': 'Mozilla/5.0'})
-        resp = urllib.request.urlopen(req, timeout=4)
+        resp = urllib.request.urlopen(req, timeout=5)
         return Response(resp.read(), content_type=resp.headers.get('Content-Type', 'image/jpeg'))
     except Exception:
         return Response("Error", status=404)
@@ -371,88 +379,99 @@ def cover_proxy():
 def search():
     query = request.json.get('query', '').strip()
     tracks = []
-    
+
+    # 1. Ищем метаданные и HD-обложки через Apple iTunes Search API
     try:
-        data = fetch_json(f"{DEEZER_API}/search?q={urllib.parse.quote(query)}&limit=8")
-        for item in data.get('data', []):
+        url = build_url("apple.com", "/search", {"term": query, "media": "music", "limit": 8})
+        data = fetch_json(url)
+        for item in data.get('results', []):
+            art = item.get('artworkUrl100', '').replace('100x100bb', '300x300bb')
             tracks.append({
-                'id': f"dz_{item['id']}",
-                'title': item.get('title'),
-                'artist': item.get('artist', {}).get('name', 'KRON Artist'),
-                'artist_id': str(item.get('artist', {}).get('id', '')),
-                'cover': item.get('album', {}).get('cover_medium', ''),
-                'duration': format_duration(item.get('duration', 0)),
+                'id': f"it_{item.get('trackId')}",
+                'title': item.get('trackName'),
+                'artist': item.get('artistName', 'KRON Artist'),
+                'cover': art,
+                'duration': format_duration((item.get('trackTimeMillis') or 0) // 1000),
                 'sc_url': ''
             })
     except Exception:
         pass
 
-    if not tracks:
-        opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"scsearch8:{query}", download=False)
-            for entry in info.get('entries', []):
-                dur = entry.get('duration') or 0
-                if dur and dur < 45:
-                    continue
-                tracks.append({
-                    'id': f"sc_{entry.get('id')}",
-                    'title': entry.get('title'),
-                    'artist': entry.get('uploader') or 'KRON Underground',
-                    'artist_id': '',
-                    'cover': entry.get('thumbnail') or '',
-                    'duration': format_duration(dur),
-                    'sc_url': entry.get('url')
-                })
+    # 2. Если редкий ремикс — дополняем поиском из SoundCloud
+    if len(tracks) < 3:
+        try:
+            opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"scsearch6:{query}", download=False)
+                for entry in info.get('entries', []):
+                    dur = entry.get('duration') or 0
+                    if dur and dur < 45:
+                        continue
+                    tracks.append({
+                        'id': f"sc_{entry.get('id')}",
+                        'title': entry.get('title'),
+                        'artist': entry.get('uploader') or 'KRON Underground',
+                        'cover': entry.get('thumbnail') or '',
+                        'duration': format_duration(dur),
+                        'sc_url': entry.get('url')
+                    })
+        except Exception:
+            pass
 
     return jsonify({'tracks': tracks})
 
-def download_sc_mp3(page_url, q):
+def extract_any_audio(page_url, q):
     opts = {'quiet': True, 'noplaylist': True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(page_url, download=False)
         formats = info.get('formats', [])
         headers = info.get('http_headers', {'User-Agent': 'Mozilla/5.0'})
         
-        mp3_direct = [
-            f for f in formats 
-            if f.get('ext') == 'mp3' and 'm3u8' not in f.get('protocol', '') and f.get('url')
-        ]
-        if mp3_direct:
-            idx = 0 if q == 'low' else (-1 if q == 'high' else len(mp3_direct)//2)
-            req = urllib.request.Request(mp3_direct[idx]['url'], headers=headers)
-            return urllib.request.urlopen(req, timeout=15).read()
+        # Берем ВСЕ аудиоформаты (MP3, M4A, AAC, Opus, OGG)
+        audio_formats = [f for f in formats if f.get('acodec') != 'none' and f.get('url')]
+        if not audio_formats:
+            return None, 'audio/mpeg'
 
-        mp3_hls = [
-            f for f in formats 
-            if ('mp3' in f.get('format_id', '') or f.get('ext') == 'mp3') and f.get('url')
-        ]
-        if mp3_hls:
-            m3u8_url = mp3_hls[-1]['url']
-            req = urllib.request.Request(m3u8_url, headers=headers)
-            m3u8_text = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
-            audio_bytes = bytearray()
-            for line in m3u8_text.splitlines():
-                line = line.strip()
-                if line and not line.startswith('#'):
-                    seg_url = urllib.parse.urljoin(m3u8_url, line)
-                    seg_req = urllib.request.Request(seg_url, headers=headers)
-                    audio_bytes.extend(urllib.request.urlopen(seg_req, timeout=10).read())
-            return bytes(audio_bytes)
-    return None
+        # Приоритет: сначала прямые HTTP-потоки, затем HLS
+        direct = [f for f in audio_formats if 'm3u8' not in f.get('protocol', '') and '.m3u8' not in f.get('url', '')]
+        chosen_list = direct if direct else audio_formats
+        idx = 0 if q == 'low' else (-1 if q == 'high' else len(chosen_list) // 2)
+        chosen = chosen_list[idx]
 
-@app.route('/get_mp3')
-def get_mp3():
+        ext = chosen.get('ext', 'mp3')
+        mime = 'audio/mp4' if ext in ('m4a', 'mp4') else ('audio/ogg' if ext in ('opus', 'ogg') else 'audio/mpeg')
+        stream_url = chosen['url']
+
+        if 'm3u8' not in chosen.get('protocol', '') and '.m3u8' not in stream_url:
+            req = urllib.request.Request(stream_url, headers=headers)
+            return urllib.request.urlopen(req, timeout=15).read(), mime
+
+        # Если поток сегментированный (HLS) — склеиваем его на сервере
+        req = urllib.request.Request(stream_url, headers=headers)
+        m3u8_text = urllib.request.urlopen(req, timeout=10).read().decode('utf-8')
+        buf = bytearray()
+        for line in m3u8_text.splitlines():
+            line = line.strip()
+            if line and not line.startswith('#'):
+                seg_url = urllib.parse.urljoin(stream_url, line)
+                seg_req = urllib.request.Request(seg_url, headers=headers)
+                buf.extend(urllib.request.urlopen(seg_req, timeout=10).read())
+        return bytes(buf), mime
+
+@app.route('/stream')
+def stream():
     q_text = request.args.get('q_text', '').strip()
     sc_url = request.args.get('sc_url', '').strip()
     q = request.args.get('q', 'med')
 
     try:
+        # 1. Если прямая ссылка SoundCloud уже есть
         if sc_url:
-            data = download_sc_mp3(sc_url, q)
-            if data and len(data) > 20000:
-                return Response(data, content_type='audio/mpeg', headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
+            data, mime = extract_any_audio(sc_url, q)
+            if data and len(data) > 15000:
+                return Response(data, content_type=mime, headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
 
+        # 2. Ищем полный трек на SoundCloud (любой аудиоформат)
         opts = {'quiet': True, 'extract_flat': True, 'socket_timeout': 8}
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"scsearch5:{q_text}", download=False)
@@ -460,56 +479,53 @@ def get_mp3():
                 dur = entry.get('duration') or 0
                 if dur and dur < 50:
                     continue
-                candidate_url = entry.get('url')
-                if candidate_url:
-                    data = download_sc_mp3(candidate_url, q)
-                    if data and len(data) > 20000:
-                        return Response(data, content_type='audio/mpeg', headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
+                if entry.get('url'):
+                    try:
+                        data, mime = extract_any_audio(entry['url'], q)
+                        if data and len(data) > 15000:
+                            return Response(data, content_type=mime, headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
+                    except Exception:
+                        continue
 
-        return Response("Track not found", status=404)
+        # 3. Резерв: если на SoundCloud трек закрыт — берем полный аудиопоток с YouTube
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            yt_info = ydl.extract_info(f"ytsearch2:{q_text} audio", download=False)
+            for entry in yt_info.get('entries', []):
+                if entry.get('url'):
+                    try:
+                        data, mime = extract_any_audio(entry['url'], q)
+                        if data and len(data) > 15000:
+                            return Response(data, content_type=mime, headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
+                    except Exception:
+                        continue
+
+        return Response("Not found", status=404)
     except Exception as e:
         return Response(str(e), status=502)
 
 @app.route('/smart_wave', methods=['POST'])
 def smart_wave():
-    data = request.json
-    artist_name = data.get('artist', 'Miyagi').strip()
-    artist_id = data.get('artist_id', '').strip()
+    artist = request.json.get('artist', 'Miyagi').strip()
     tracks = []
-
     try:
-        if not artist_id:
-            s_data = fetch_json(f"{DEEZER_API}/search/artist?q={urllib.parse.quote(artist_name)}&limit=1")
-            if s_data.get('data'):
-                artist_id = str(s_data['data'][0]['id'])
-
-        if artist_id:
-            rel_data = fetch_json(f"{DEEZER_API}/artist/{artist_id}/related?limit=6")
-            related_artists = rel_data.get('data', [])
-            random.shuffle(related_artists)
-
-            target_ids = [artist_id] + [str(a['id']) for a in related_artists[:3]]
-            for tid in target_ids:
-                top_data = fetch_json(f"{DEEZER_API}/artist/{tid}/top?limit=4")
-                for item in top_data.get('data', []):
-                    tracks.append({
-                        'id': f"dz_{item['id']}",
-                        'title': item.get('title'),
-                        'artist': item.get('artist', {}).get('name', artist_name),
-                        'artist_id': tid,
-                        'cover': item.get('album', {}).get('cover_medium', ''),
-                        'duration': format_duration(item.get('duration', 0)),
-                        'sc_url': ''
-                    })
-            random.shuffle(tracks)
+        # Ищем треки артиста и похожие коллаборации через Apple iTunes API
+        url = build_url("apple.com", "/search", {"term": artist, "media": "music", "limit": 15})
+        data = fetch_json(url)
+        results = data.get('results', [])
+        random.shuffle(results)
+        for item in results[:8]:
+            art = item.get('artworkUrl100', '').replace('100x100bb', '300x300bb')
+            tracks.append({
+                'id': f"it_{item.get('trackId')}",
+                'title': item.get('trackName'),
+                'artist': item.get('artistName', artist),
+                'cover': art,
+                'duration': format_duration((item.get('trackTimeMillis') or 0) // 1000),
+                'sc_url': ''
+            })
     except Exception:
         pass
-
-    if not tracks:
-        with app.test_request_context(json={'query': artist_name}):
-            return search()
-
-    return jsonify({'tracks': tracks[:8]})
+    return jsonify({'tracks': tracks})
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
